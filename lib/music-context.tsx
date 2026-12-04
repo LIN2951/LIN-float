@@ -4,11 +4,11 @@
 import { createContext, useContext, useState, useRef, useCallback, useEffect, useMemo, type ReactNode } from "react";
 import type { MusicTrack } from "./music-storage";
 import { getAudioBlob, markTrackPlayed } from "./music-storage";
-import { findPlayableMatch, getNeteaseLyrics, getNeteasePlayUrl, getNeteasePlayInfo, getNeteaseSongDetail, loadMusicSourceConfig } from "./music-service";
+import { findPlayableMatch, getNeteaseLyrics, getNeteaseLyricData, getNeteasePlayUrl, getNeteasePlayInfo, getNeteaseSongDetail, loadMusicSourceConfig } from "./music-service";
 import { getFreePlayUrl } from "./music-free-source";
 import { kvGet, kvSet, kvRemove, registerKvMigration } from "./kv-db";
 import { registerMusicControlBridge } from "./music-control-bridge";
-import { applyMusicTheme, loadMusicTheme, MUSIC_THEME_EVENT } from "./music-bg";
+import { applyMusicTheme, loadMusicThemeMode, resolveMusicTheme, MUSIC_THEME_EVENT } from "./music-theme";
 import { ytEngine } from "./youtube-engine";
 
 /** Fired when an external link track has no playable source. */
@@ -156,12 +156,17 @@ export function MusicProvider({ children }: { children: ReactNode }) {
     const [showFullPlayer, setShowFullPlayer] = useState(false);
     const [floatDismissed, setFloatDismissed] = useState(false);
 
-    // Apply the persisted music theme (dark / light) globally on mount.
+    // Apply the persisted music theme globally; follow the system when set to "auto".
     useEffect(() => {
-        applyMusicTheme(loadMusicTheme());
-        const onChange = () => applyMusicTheme(loadMusicTheme());
-        window.addEventListener(MUSIC_THEME_EVENT, onChange);
-        return () => window.removeEventListener(MUSIC_THEME_EVENT, onChange);
+        const apply = () => applyMusicTheme(resolveMusicTheme(loadMusicThemeMode()));
+        apply();
+        const media = window.matchMedia("(prefers-color-scheme: dark)");
+        window.addEventListener(MUSIC_THEME_EVENT, apply);
+        media.addEventListener("change", apply);
+        return () => {
+            window.removeEventListener(MUSIC_THEME_EVENT, apply);
+            media.removeEventListener("change", apply);
+        };
     }, []);
 
     // Persist queue on change.
@@ -174,6 +179,29 @@ export function MusicProvider({ children }: { children: ReactNode }) {
     useEffect(() => {
         persistLastTrack(currentTrack);
     }, [currentTrack]);
+
+    // 自动补全网易云当前歌曲的歌词与译文（解决从外部/一起听选歌播放时无歌词问题）
+    useEffect(() => {
+        const track = currentTrack;
+        if (!track || !track.id.startsWith("netease_")) return;
+        if (track.lyrics !== undefined && track.tlyrics !== undefined) return;
+        const nid = parseInt(track.id.replace("netease_", ""), 10);
+        if (!nid) return;
+        let cancelled = false;
+        getNeteaseLyricData(nid).then(data => {
+            if (cancelled) return;
+            setCurrentTrack(prev => {
+                if (!prev || prev.id !== track.id) return prev;
+                if (prev.lyrics === data.lyrics && prev.tlyrics === data.tlyrics) return prev;
+                return {
+                    ...prev,
+                    lyrics: prev.lyrics || data.lyrics,
+                    tlyrics: prev.tlyrics || data.tlyrics,
+                };
+            });
+        }).catch(() => {});
+        return () => { cancelled = true; };
+    }, [currentTrack?.id]);
 
     /** Wrapped setQueue with max size enforcement */
     const setQueue = useCallback((tracks: MusicTrack[]) => {
@@ -234,6 +262,12 @@ export function MusicProvider({ children }: { children: ReactNode }) {
                 audio.play().catch(() => {});
                 return;
             }
+            setIsPlaying(false);
+            setCurrentTime(0);
+            setDuration(0);
+            window.dispatchEvent(new CustomEvent("music-playback-failed", {
+                detail: { message: "音频加载失败，可能是 VIP 歌曲或版权限制" }
+            }));
             if (track.source === "dlsite") {
                 notifyPlaybackError("试听片段加载失败，可能已被 DLsite 调整，可重新解析链接或上传正版 MP3");
             } else if (track.source === "reddit") {
@@ -795,16 +829,17 @@ export function MusicProvider({ children }: { children: ReactNode }) {
                 if (!url) url = await getFreePlayUrl(track, bases);
             }
             if (!url) return { ok: false, message: "该歌曲暂无可用播放源" };
-            const [detail, lyrics] = await Promise.all([
+            const [detail, lyricData] = await Promise.all([
                 getNeteaseSongDetail(nid).catch(() => null),
-                getNeteaseLyrics(nid).catch(() => ""),
+                getNeteaseLyricData(nid).catch(() => ({ lyrics: "", tlyrics: "" })),
             ]);
             const resolvedTrack: MusicTrack = {
                 ...track,
                 title: detail?.name || track.title,
                 artist: detail?.artists || track.artist,
                 coverUrl: detail?.coverUrl || track.coverUrl,
-                lyrics: lyrics || track.lyrics,
+                lyrics: lyricData.lyrics || track.lyrics,
+                tlyrics: lyricData.tlyrics || track.tlyrics,
             };
             playUrl(url, resolvedTrack);
             return { ok: true, message: `正在播放「${resolvedTrack.title}」`, track: resolvedTrack };
@@ -823,9 +858,9 @@ export function MusicProvider({ children }: { children: ReactNode }) {
         }
         if (result.source === "netease" && result.neteaseResult && onlineUrl) {
             const r = result.neteaseResult;
-            const [detail, lyrics] = await Promise.all([
+            const [detail, lyricData] = await Promise.all([
                 getNeteaseSongDetail(r.id).catch(() => null),
-                getNeteaseLyrics(r.id).catch(() => ""),
+                getNeteaseLyricData(r.id).catch(() => ({ lyrics: "", tlyrics: "" })),
             ]);
             const track: MusicTrack = {
                 id: `netease_${r.id}`,
@@ -833,7 +868,8 @@ export function MusicProvider({ children }: { children: ReactNode }) {
                 artist: detail?.artists || r.artists,
                 duration: r.duration / 1000,
                 coverUrl: detail?.coverUrl || r.coverUrl,
-                lyrics,
+                lyrics: lyricData.lyrics,
+                tlyrics: lyricData.tlyrics,
                 liked: false,
                 addedAt: new Date().toISOString(),
             };

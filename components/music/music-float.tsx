@@ -34,6 +34,7 @@ import {
     type MusicIslandColorSettings,
     type MusicIslandTextLines,
 } from "@/lib/music-island-color";
+import { useListeningPresence, ListeningPlanets } from "./listening-presence";
 
 /** Controls plus the high-frequency currentTime needed by the cards. */
 type MusicFloatPlayer = MusicControlsValue & { currentTime: number };
@@ -85,6 +86,7 @@ function MusicFloatOrb({
     accent?: string;
     accentSoft?: string;
 }) {
+    const presence = useListeningPresence();
     const rootRef = useRef<HTMLDivElement>(null);
     const [pos, setPos] = useState({ x: 320, y: 620 });
     const [side, setSide] = useState<"left" | "right">("right");
@@ -207,6 +209,7 @@ function MusicFloatOrb({
     }, [player]);
 
     const progressPct = player.duration > 0 ? clampValue(player.currentTime / player.duration, 0, 1) * 100 : 0;
+    const together = presence.room?.status === "joined";
 
     return (
         <div
@@ -217,6 +220,7 @@ function MusicFloatOrb({
             {...(tucked ? { "data-tucked": "" } : {})}
             {...(dragging ? { "data-dragging": "" } : {})}
             {...(dismissing ? { "data-dismissing": "" } : {})}
+            {...(together ? { "data-together": "" } : {})}
             style={{
                 left: pos.x,
                 top: pos.y,
@@ -309,6 +313,8 @@ function MusicFloatOrb({
                 )}
                 {!hideWave && <span className="music-float-orb-wave"><WaveBars playing={player.isPlaying} /></span>}
             </div>
+
+            {together && !expanded && !tucked && <ListeningPlanets presence={presence} playing={player.isPlaying} />}
 
             {expanded && (
                 <button className="music-float-close" onClick={handleClose} title="关闭音乐">
