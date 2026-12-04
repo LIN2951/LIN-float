@@ -16,6 +16,7 @@ export type MusicTrack = {
     streamFallbackUrl?: string;
     sampleUrl?: string;      // DLsite trial clip
     canonicalUrl?: string;   // canonical page URL to reopen the source
+    tlyrics?: string;        // Translation LRC format
     liked: boolean;
     addedAt: string;         // ISO timestamp
     lastPlayedAt?: string;   // ISO timestamp
