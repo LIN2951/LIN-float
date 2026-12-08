@@ -445,9 +445,9 @@ export function MusicProvider({ children }: { children: ReactNode }) {
         }
     }, []);
 
-    const loadAndPlay = useCallback(async (trackInput: MusicTrack) => {
+    const loadAndPlay = useCallback(async (trackInput: MusicTrack, canPlay?: () => boolean): Promise<boolean> => {
         const audio = audioRef.current;
-        if (!audio) return;
+        if (!audio || canPlay?.() === false) return false;
         let track = trackInput;
 
         // 每次切歌分配一个递增 token，异步解析播放地址结束后若已不是最新一次切歌，
@@ -475,10 +475,21 @@ export function MusicProvider({ children }: { children: ReactNode }) {
         // 统一收尾：只有最新一次切歌有权改状态；失败时必须把「播放中」撤掉并提示，
         // 绝不能把状态悬挂在「显示新歌、按钮播放中、声音却停在上一首」的错位上。
         const finish = (message: string) => {
-            if (token !== switchTokenRef.current) return;
+            if (aborted()) return false;
             switchingRef.current = false;
             setIsPlaying(false);
             notifyPlaybackError(message);
+        };
+        // 被更新的一次切歌顶替，或调用方取消（如已退出一起听）都要中止；
+        // 取消时必须复位「切歌中」标记，否则播放/暂停按钮会被卡住。
+        const aborted = () => {
+            if (token !== switchTokenRef.current) return true;
+            if (canPlay?.() === false) {
+                switchingRef.current = false;
+                setIsPlaying(false);
+                return true;
+            }
+            return false;
         };
         // 给 audio 装载新地址时同步登记引擎里「实际装载」的歌曲 id，
         // 供 togglePlay/resume 校验：装载不一致时禁止把上一首恢复播放。
@@ -497,11 +508,11 @@ export function MusicProvider({ children }: { children: ReactNode }) {
                 await ytEngine.load(videoId);
             } catch {
                 finish("YouTube 播放器加载失败，请检查网络后重试");
-                return;
+                return false;
             }
             loadedTrackIdRef.current = track.id;
             if (token === switchTokenRef.current) switchingRef.current = false;
-            return;
+            return true;
         }
 
         fallbackTriedRef.current = false;
@@ -525,10 +536,10 @@ export function MusicProvider({ children }: { children: ReactNode }) {
                 ]);
                 playUrl = officialUrl || freeUrl;
             }
-            if (token !== switchTokenRef.current) return; // 期间又切了别的歌
+            if (aborted()) return false; // 期间又切了别的歌
             if (!playUrl) {
                 finish("该歌曲暂无可用播放源");
-                return;
+                return false;
             }
             assignSrc(playUrl);
             // 从队列切歌时，队列里的歌可能还没有封面/歌词，这里补齐，
@@ -557,7 +568,7 @@ export function MusicProvider({ children }: { children: ReactNode }) {
         } else if (track.source === "dlsite") {
             // Purchased MP3 bound to this link first; otherwise the trial clip.
             const blob = await getAudioBlob(track.id).catch(() => null);
-            if (token !== switchTokenRef.current) return;
+            if (aborted()) return false;
             if (blob) {
                 const url = URL.createObjectURL(blob);
                 blobUrlRef.current = url;
@@ -567,7 +578,7 @@ export function MusicProvider({ children }: { children: ReactNode }) {
                 assignSrc(track.sampleUrl);
             } else {
                 finish("该 DLsite 作品没有试听片段，可上传购买的正版 MP3 绑定后播放");
-                return;
+                return false;
             }
         } else if (track.source === "reddit") {
             if (track.streamUrl) {
@@ -577,15 +588,15 @@ export function MusicProvider({ children }: { children: ReactNode }) {
                 fallbackTriedRef.current = true;
             } else {
                 finish("该 Reddit 帖子没有可播放的音轨");
-                return;
+                return false;
             }
         } else {
             // Local tracks: load blob from IndexedDB
             const blob = await getAudioBlob(track.id).catch(() => null);
-            if (token !== switchTokenRef.current) return;
+            if (aborted()) return false;
             if (!blob) {
                 finish("本地音频文件不存在或已被删除");
-                return;
+                return false;
             }
             const url = URL.createObjectURL(blob);
             blobUrlRef.current = url;
@@ -599,10 +610,10 @@ export function MusicProvider({ children }: { children: ReactNode }) {
             track = { ...track, lastPlayedAt: playedAt };
         }
 
+        if (aborted()) return false;
         currentTrackRef.current = track;
         setCurrentTrack(track);
         setCurrentTime(0);
-
         try {
             await audio.play();
             if (token === switchTokenRef.current) setIsPlaying(true);
@@ -613,6 +624,7 @@ export function MusicProvider({ children }: { children: ReactNode }) {
             // 只有最新一次切歌有权复位 switching 标记
             if (token === switchTokenRef.current) switchingRef.current = false;
         }
+        return true;
     }, [cleanupBlobUrl, notifyPlaybackError]);
 
     useEffect(() => { loadAndPlayRef.current = (t) => { void loadAndPlay(t); }; }, [loadAndPlay]);
@@ -811,9 +823,8 @@ export function MusicProvider({ children }: { children: ReactNode }) {
         });
     }, []);
 
-    const playResolvedTrack = useCallback(async (track: MusicTrack): Promise<{ ok: boolean; message: string; track?: MusicTrack }> => {
-        setFloatDismissed(false);
-        setQueueRaw(prev => prev.some(item => item.id === track.id) ? prev : [track, ...prev]);
+    const playResolvedTrack = useCallback(async (track: MusicTrack, canPlay?: () => boolean): Promise<{ ok: boolean; message: string; track?: MusicTrack }> => {
+        if (canPlay?.() === false) return { ok: false, message: "播放已取消" };
 
         if (track.id.startsWith("netease_")) {
             const nid = parseInt(track.id.replace("netease_", ""), 10);
@@ -841,20 +852,28 @@ export function MusicProvider({ children }: { children: ReactNode }) {
                 lyrics: lyricData.lyrics || track.lyrics,
                 tlyrics: lyricData.tlyrics || track.tlyrics,
             };
+            if (canPlay?.() === false) return { ok: false, message: "播放已取消" };
+            setQueueRaw(prev => prev.some(item => item.id === track.id) ? prev : [track, ...prev]);
             playUrl(url, resolvedTrack);
             return { ok: true, message: `正在播放「${resolvedTrack.title}」`, track: resolvedTrack };
         }
 
-        playTrack(track);
+        if (!await loadAndPlay(track, canPlay) || canPlay?.() === false) {
+            return { ok: false, message: "歌曲已不可播放或播放已取消" };
+        }
+        setFloatDismissed(false);
+        setQueueRaw(prev => prev.some(item => item.id === track.id) ? prev : [track, ...prev]);
         return { ok: true, message: `正在播放「${track.title}」`, track };
-    }, [playTrack, playUrl]);
+    }, [loadAndPlay, playUrl]);
 
-    const playByQuery = useCallback(async (query: string, artist?: string): Promise<{ ok: boolean; message: string; track?: MusicTrack }> => {
+    const playByQuery = useCallback(async (query: string, artist?: string, canPlay?: () => boolean): Promise<{ ok: boolean; message: string; track?: MusicTrack }> => {
+        if (canPlay?.() === false) return { ok: false, message: "播放已取消" };
         const found = await findPlayableMatch(query, artist);
+        if (canPlay?.() === false) return { ok: false, message: "播放已取消" };
         if (!found) return { ok: false, message: "没有找到可播放的音乐" };
         const { result, playUrl: onlineUrl } = found;
         if (result.source === "local" && result.localTrack) {
-            return playResolvedTrack(result.localTrack);
+            return playResolvedTrack(result.localTrack, canPlay);
         }
         if (result.source === "netease" && result.neteaseResult && onlineUrl) {
             const r = result.neteaseResult;
@@ -873,6 +892,7 @@ export function MusicProvider({ children }: { children: ReactNode }) {
                 liked: false,
                 addedAt: new Date().toISOString(),
             };
+            if (canPlay?.() === false) return { ok: false, message: "播放已取消" };
             setFloatDismissed(false);
             setQueueRaw(prev => prev.some(item => item.id === track.id) ? prev : [track, ...prev]);
             playUrl(onlineUrl, track);

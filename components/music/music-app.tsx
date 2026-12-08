@@ -76,10 +76,9 @@ function FloatSizeStepper({
 export default function MusicApp({ onClose, headerAccessory, initialTogether = false, listeningSessionId }: Props) {
     const [tracks, setTracks] = useState<MusicTrack[]>([]);
     const [loading, setLoading] = useState(true);
+    const [localView, setLocalView] = useState<"library" | "recent">("library");
     const [tab, setTab] = useState<TabId>(initialTogether ? "together" : "mine");
     const [hasNetease, setHasNetease] = useState(false);
-    // 没配置网易云时「我的」页没有内容，直接显示本地音乐
-    const showLocal = tab === "local" || (tab === "mine" && !hasNetease);
     const [showSettings, setShowSettings] = useState(false);
     const [showOtomePlayer, setShowOtomePlayer] = useState(false);
     const [showCssEditor, setShowCssEditor] = useState(false);
@@ -391,6 +390,16 @@ export default function MusicApp({ onClose, headerAccessory, initialTogether = f
         );
     }
 
+    const recentLocalTracks = tracks.filter(track => track.lastPlayedAt || (player.currentTrack?.id === track.id && player.currentTrack.lastPlayedAt))
+        .map(track => player.currentTrack?.id === track.id ? { ...track, lastPlayedAt: player.currentTrack.lastPlayedAt ?? track.lastPlayedAt } : track)
+        .sort((a, b) => (b.lastPlayedAt ?? "").localeCompare(a.lastPlayedAt ?? ""));
+    const shownLocalTracks = localView === "recent" ? recentLocalTracks : tracks;
+    const openLocal = (view: "library" | "recent") => {
+        setLocalView(view);
+        setTab("local");
+        void loadAllTracks().then(setTracks);
+    };
+
     return (
         <div
             className={`music-app ${privateStyles.app}`}
@@ -420,6 +429,7 @@ export default function MusicApp({ onClose, headerAccessory, initialTogether = f
                     <button className="music-header-action" onClick={() => {
                         if (dailyView) { setDailyView(null); }
                         else if (activePlaylist) { setActivePlaylist(null); }
+                        else if (tab === "local") { setTab("mine"); }
                         else { onClose(); }
                     }} title="返回" aria-label="返回">
                         <ChevronLeft size={24} strokeWidth={1.5} />
@@ -479,7 +489,7 @@ export default function MusicApp({ onClose, headerAccessory, initialTogether = f
                 />
             ))}
 
-            {tab === "mine" && hasNetease && (
+            {tab === "mine" && (
                 <MineTab
                     player={player}
                     formatTime={formatTime}
@@ -490,23 +500,29 @@ export default function MusicApp({ onClose, headerAccessory, initialTogether = f
                     playlists={playlists}
                     loading={playlistsLoading}
                     onToast={showMusicToast}
-                    onGoLocal={() => setTab("local")}
+                    onGoLocal={() => openLocal("library")}
+                    onGoLocalRecent={() => openLocal("recent")}
+                    hasNetease={hasNetease}
                     onOpenSettings={() => setShowSettings(true)}
                 />
             )}
 
-            {showLocal && (
+            {tab === "local" && (
                 <>
                     {/* Header Action: Upload Area inside the tab - Removed inline version */}
                     <input ref={fileInputRef} type="file" accept="audio/*,.mp3,.m4a,.aac,.ogg,.wav,.flac" multiple hidden onChange={(e) => handleUpload(e.target.files)} />
 
+                    <div className="music-mine-subtabs" role="group" aria-label="本地音乐视图">
+                        <button type="button" data-active={localView === "library" ? "" : undefined} onClick={() => openLocal("library")}>本地音乐</button>
+                        <button type="button" data-active={localView === "recent" ? "" : undefined} onClick={() => openLocal("recent")}>本地播放记录</button>
+                    </div>
                     {/* Song list */}
                     {loading ? (
                         <div className="music-empty"><div className="music-empty-text">加载中...</div></div>
-                    ) : tracks.length === 0 ? (
-                        <div className="music-empty"><div className="music-empty-icon">♪</div><div className="music-empty-text">还没有音乐</div></div>
+                    ) : shownLocalTracks.length === 0 ? (
+                        <div className="music-empty"><div className="music-empty-icon">♪</div><div className="music-empty-text">{localView === "recent" ? "还没有本地播放记录" : "还没有音乐"}</div></div>
                     ) : (
-                        <SongList tracks={tracks} player={player} formatTime={formatTime} onDelete={handleDelete} onPlay={handlePlay} />
+                        <SongList tracks={shownLocalTracks} player={player} formatTime={formatTime} onDelete={handleDelete} onPlay={handlePlay} />
                     )}
                 </>
             )}
@@ -516,7 +532,7 @@ export default function MusicApp({ onClose, headerAccessory, initialTogether = f
             )}
 
             {/* Floating buttons */}
-            {showLocal && (
+            {tab === "local" && (
                 <>
                     <button
                         className="music-fab-add"
@@ -826,7 +842,7 @@ function DailySongsPage({ songs, player, formatTime, onPlayNetease, onPlayAll }:
 }
 
 // ── Mine Tab（网易云「我的」页式排版：全部真数据，拿不到的板块直接隐藏） ──
-function MineTab({ player, formatTime, onPlayNetease, onPlayAll, activePlaylist, setActivePlaylist, playlists, loading, onToast, onGoLocal, onOpenSettings }: {
+function MineTab({ player, formatTime, onPlayNetease, onPlayAll, activePlaylist, setActivePlaylist, playlists, loading, onToast, onGoLocal, onGoLocalRecent, onOpenSettings, hasNetease }: {
     player: MusicControlsValue;
     formatTime: (s: number) => string;
     onPlayNetease: (r: NeteaseSearchResult, list?: NeteaseSearchResult[]) => void;
@@ -837,6 +853,8 @@ function MineTab({ player, formatTime, onPlayNetease, onPlayAll, activePlaylist,
     loading: boolean;
     onToast: (text: string) => void;
     onGoLocal: () => void;
+    onGoLocalRecent: () => void;
+    hasNetease: boolean;
     onOpenSettings: () => void;
 }) {
     const [weekRecords, setWeekRecords] = useState<NeteasePlayRecord[]>(() => readMusicCache("music-user-week-records", []));
@@ -978,7 +996,7 @@ function MineTab({ player, formatTime, onPlayNetease, onPlayAll, activePlaylist,
                     <div className="music-mine-ava">
                         {userDetail?.avatarUrl ? <img src={userDetail.avatarUrl} alt="" /> : <span>{(userDetail?.nickname || "我").slice(0, 1)}</span>}
                     </div>
-                    <div className="music-mine-name">{userDetail?.nickname || "未登录"}</div>
+                    <div className="music-mine-name">{userDetail?.nickname || (hasNetease ? "未登录" : "我的音乐")}</div>
                     {userDetail?.signature && <div className="music-mine-sig">{userDetail.signature}</div>}
                     {statItems.length > 0 && (
                         <div className="music-mine-stats">
@@ -988,18 +1006,19 @@ function MineTab({ player, formatTime, onPlayNetease, onPlayAll, activePlaylist,
                         </div>
                     )}
                     <div className="music-mine-chips">
-                        <button onClick={() => { setMineTab("music"); setMineSub("recent"); }}>
+                        <button onClick={onGoLocalRecent}>
                             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2" /></svg>
-                            最近
+                            本地播放记录
                         </button>
+                        {hasNetease && <button onClick={() => { setMineTab("music"); setMineSub("recent"); }}>云端近期</button>}
                         <button onClick={onGoLocal}>
                             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><path d="M12 3v10" /><path d="m8 9 4 4 4-4" /><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" /></svg>
                             本地
                         </button>
-                        <button onClick={() => { setMineTab("music"); setMineSub("created"); }}>
+                        {hasNetease && <button onClick={() => { setMineTab("music"); setMineSub("created"); }}>
                             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><path d="M3 6h13" /><path d="M3 12h9" /><path d="M3 18h6" /><circle cx="17.5" cy="17" r="2.5" /><path d="M20 17V9l3-1" /></svg>
                             歌单
-                        </button>
+                        </button>}
                         <button onClick={onOpenSettings}>
                             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><path d="M5 21v-6" /><path d="M5 11V3" /><path d="M12 21v-9" /><path d="M12 8V3" /><path d="M19 21v-4" /><path d="M19 13V3" /><path d="M3 15h4" /><path d="M10 8h4" /><path d="M17 17h4" /></svg>
                             设置
@@ -1021,7 +1040,7 @@ function MineTab({ player, formatTime, onPlayNetease, onPlayAll, activePlaylist,
             )}
 
             {/* 顶层 tabs：播客/笔记拿不到内容就不出现 */}
-            {(djRadios.length > 0 || userEvents.length > 0) && (
+            {hasNetease && (djRadios.length > 0 || userEvents.length > 0) && (
                 <div className="music-mine-tabs">
                     <button {...(mineTab === "music" ? { "data-active": "" } : {})} onClick={() => setMineTab("music")}>音乐</button>
                     {djRadios.length > 0 && <button {...(mineTab === "podcast" ? { "data-active": "" } : {})} onClick={() => setMineTab("podcast")}>播客</button>}
@@ -1029,7 +1048,7 @@ function MineTab({ player, formatTime, onPlayNetease, onPlayAll, activePlaylist,
                 </div>
             )}
 
-            {mineTab === "music" && (
+            {hasNetease && mineTab === "music" && (
                 <>
                     <div className="music-mine-subtabs">
                         <button {...(mineSub === "recent" ? { "data-active": "" } : {})} onClick={() => setMineSub("recent")}>近期</button>
