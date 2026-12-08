@@ -6,6 +6,8 @@ plugins {
 // 签名：CI 里通过环境变量注入 keystore（见 android-shell/README.md）；
 // 没有配置时 release 构建产出未签名 APK，debug 构建始终可直接安装测试。
 def ksFile = System.getenv("SHELL_KEYSTORE_FILE")
+// 安装包名。与旧版不同才能和旧 App 并存安装；可用环境变量 SHELL_APP_ID 覆盖。
+def appId = System.getenv("SHELL_APP_ID") ?: "app.floatphone.shell.lin"
 def siteUrl = (System.getenv("SHELL_SITE_URL") ?: "https://mofloatxlx.vercel.app").replaceAll('/+$', '')
 
 android {
@@ -13,7 +15,7 @@ android {
     compileSdk 34
 
     defaultConfig {
-        applicationId "app.floatphone.shell"
+        applicationId appId
         minSdk 26
         targetSdk 34
         versionCode 1
