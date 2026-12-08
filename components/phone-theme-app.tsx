@@ -55,7 +55,7 @@ import {
 } from "@/lib/theme-storage";
 import { BINDING_ACCENTS } from "@/lib/ui-accent-colors";
 import { ConfirmDialog, ContentDialog } from "@/components/ui/modal";
-import { loadLockScreenSettings, saveLockScreenSettings, type LockScreenSettings } from "@/lib/lockscreen-settings";
+import { loadLockScreenSettings, saveLockScreenSettings, lockNow, LOCK_SCREEN_STYLES, type LockScreenSettings } from "@/lib/lockscreen-settings";
 import type { DIYWidgetTemplate } from "@/lib/widget-types";
 import { DIYWidgetEditor } from "@/components/widgets/diy-widget-editor";
 import {
@@ -865,28 +865,52 @@ export function PhoneThemeApp({
           onCancel={() => setShowLockPanel(false)}
         >
           <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-            {/* 隐藏锁屏开关 */}
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-              <span style={{ fontSize: "calc(13px*var(--app-text-scale,1))", color: "var(--c-text)" }}>{"隐藏锁屏"}</span>
-              <label className="block w-10 h-[22px] cursor-pointer relative shrink-0" onClick={(e) => e.stopPropagation()}>
-                <input
-                  type="checkbox"
-                  checked={lockSettings.hidden}
-                  onChange={(e) => updateLockSettings({ hidden: e.target.checked })}
-                  className="w-full h-full rounded-[11px] m-0 outline-none"
-                  style={{ appearance: "none", backgroundColor: lockSettings.hidden ? "var(--c-success)" : "var(--c-page-body-bg)", border: lockSettings.hidden ? "none" : "1px solid var(--c-input-border)", transition: "0.2s" }}
-                />
-                <div className="absolute w-[18px] h-[18px] bg-white rounded-full top-[2px] pointer-events-none" style={{ left: lockSettings.hidden ? 20 : 2, transition: "0.2s", boxShadow: "0 2px 4px rgba(0,0,0,0.15)" }} />
-              </label>
+            {/* 开启 / 隐藏 / 立即锁屏 */}
+            <div style={{ display: "flex", gap: 10 }}>
+              <button
+                type="button"
+                className="inline-flex flex-1 items-center justify-center rounded-xl border border-[var(--c-card-border)] bg-[var(--c-card)] px-3 py-2 text-xs font-medium cursor-pointer transition active:scale-95"
+                style={{ color: "var(--c-text)" }}
+                onClick={() => {
+                  updateLockSettings({ hidden: !lockSettings.hidden });
+                  onNotice(lockSettings.hidden ? "锁屏已开启" : "锁屏已隐藏");
+                }}
+              >
+                {lockSettings.hidden ? "开启锁屏" : "隐藏锁屏"}
+              </button>
+              <button
+                type="button"
+                className="inline-flex flex-1 items-center justify-center rounded-xl border border-[var(--c-card-border)] bg-[var(--c-card)] px-3 py-2 text-xs font-medium cursor-pointer transition active:scale-95"
+                style={{ color: "var(--c-text)" }}
+                onClick={() => { setShowLockPanel(false); lockNow(); }}
+              >
+                立即锁屏
+              </button>
             </div>
-            <p style={{ fontSize: "calc(11px*var(--app-text-scale,1))", color: "var(--c-icon)", lineHeight: 1.5, marginTop: -8 }}>
-              {"开启后打开应用会丝滑跳过锁屏、直接进入桌面；关闭后恢复锁屏页面。"}
+            <p style={{ fontSize: "calc(11px*var(--app-text-scale,1))", color: "var(--c-icon)", lineHeight: 1.5, marginTop: -6 }}>
+              {lockSettings.hidden ? "当前已隐藏：打开应用直接进桌面。" : "当前已开启：打开应用先显示锁屏。"}
             </p>
+
+            {/* 内置样式 */}
+            <div className="lock-style-grid">
+              {LOCK_SCREEN_STYLES.map(item => (
+                <button
+                  key={item.id}
+                  type="button"
+                  className="lock-style-card"
+                  aria-pressed={lockSettings.style === item.id}
+                  onClick={() => updateLockSettings({ style: item.id })}
+                >
+                  <span className="lock-style-thumb"><span className="lock-screen-bg" data-style={item.id} /></span>
+                  {item.label}
+                </button>
+              ))}
+            </div>
 
             {/* 锁屏壁纸设置 */}
             <div style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 8 }}>
               <div style={{ fontSize: "calc(12px*var(--app-text-scale,1))", color: "var(--c-text-title)", fontWeight: 500 }}>锁屏壁纸</div>
-              <p style={{ fontSize: "calc(11px*var(--app-text-scale,1))", color: "var(--c-icon)", lineHeight: 1.4 }}>上传本地相册照片作为锁屏背景，留空则使用默认灰白渐变。</p>
+              <p style={{ fontSize: "calc(11px*var(--app-text-scale,1))", color: "var(--c-icon)", lineHeight: 1.4 }}>上传相册照片作为锁屏背景，时钟排版跟随所选样式；清除后恢复样式自带背景。</p>
               
               <div style={{ display: "flex", gap: 12 }}>
                 <label
@@ -901,10 +925,12 @@ export function PhoneThemeApp({
                     hidden
                     onChange={async (e) => {
                       const file = e.target.files?.[0];
+                      e.target.value = "";
                       if (!file) return;
                       try {
                         const assetId = await saveThemeAssetFromBlob(file, "wallpaper");
                         updateLockSettings({ wallpaperAssetId: assetId });
+                        if (lockSettings.wallpaperAssetId) void deleteThemeAsset(lockSettings.wallpaperAssetId);
                         onNotice("锁屏壁纸已更新");
                       } catch (error) {
                         onNotice(error instanceof Error ? error.message : "壁纸上传失败");

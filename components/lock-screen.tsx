@@ -1,113 +1,145 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { getThemeAssetMap } from "@/lib/theme-storage";
-import { loadLockScreenSettings, LOCK_SCREEN_EVENT } from "@/lib/lockscreen-settings";
+import {
+    DEFAULT_LOCK_SCREEN_SETTINGS,
+    loadLockScreenSettings,
+    loadLockScreenStyleSync,
+    LOCK_SCREEN_EVENT,
+    type LockScreenStyle,
+} from "@/lib/lockscreen-settings";
 
 const WEEKDAYS = ["日", "一", "二", "三", "四", "五", "六"] as const;
+const UNLOCK_MS = 240;
 
-function pad2(n: number): string {
-    return n < 10 ? `0${n}` : `${n}`;
-}
+const pad2 = (n: number) => String(n).padStart(2, "0");
 
-function useNow() {
-    const [now, setNow] = useState(() => new Date());
+/** 只在分钟变化时刷新。首帧返回 null，避免预渲染的时间和手机时间对不上。 */
+function useMinuteClock() {
+    const [now, setNow] = useState<Date | null>(null);
     useEffect(() => {
-        const timer = window.setInterval(() => setNow(new Date()), 1000);
-        return () => window.clearInterval(timer);
+        let timer = 0;
+        const tick = () => {
+            window.clearTimeout(timer);
+            const current = new Date();
+            setNow(current);
+            timer = window.setTimeout(tick, 60_000 - (current.getTime() % 60_000) + 50);
+        };
+        tick();
+        document.addEventListener("visibilitychange", tick);
+        return () => {
+            window.clearTimeout(timer);
+            document.removeEventListener("visibilitychange", tick);
+        };
     }, []);
     return now;
 }
 
 /**
- * 锁屏（进入页）：苹果灰白极简风格
- * - 默认灰白渐变底 + 细腻颗粒噪点，大时钟 + 日期
- * - 支持上传本地壁纸作为背景
- * - 上滑或点击底部按钮丝滑进入桌面
+ * 锁屏：内置多款样式，可换成自己的照片。
+ * 性能约束：不用滤镜、毛玻璃、常驻动画；上滑时直接改 transform，不触发 React 重渲染。
  */
 export function LockScreen({ ready = false, onEnter }: { ready?: boolean; onEnter?: () => void }) {
-    const now = useNow();
-    const gestureRef = useRef<{ y: number; active: boolean }>({ y: 0, active: false });
-    const [wallpaperAssetId, setWallpaperAssetId] = useState<string | null>(null);
+    const now = useMinuteClock();
+    const rootRef = useRef<HTMLDivElement>(null);
+    const drag = useRef({ id: -1, y: 0, dy: 0, time: 0 });
+    const leaving = useRef(false);
+    const [style, setStyle] = useState<LockScreenStyle>(DEFAULT_LOCK_SCREEN_SETTINGS.style);
+    const [assetId, setAssetId] = useState<string | null>(null);
     const [wallpaperUrl, setWallpaperUrl] = useState<string | null>(null);
 
-    // 加载锁屏壁纸设置
-    useEffect(() => {
-        const settings = loadLockScreenSettings();
-        setWallpaperAssetId(settings.wallpaperAssetId);
-        
-        const handleLockScreenChange = () => {
-            const updated = loadLockScreenSettings();
-            setWallpaperAssetId(updated.wallpaperAssetId);
-        };
-        window.addEventListener(LOCK_SCREEN_EVENT, handleLockScreenChange);
-        return () => window.removeEventListener(LOCK_SCREEN_EVENT, handleLockScreenChange);
-    }, []);
+    useLayoutEffect(() => setStyle(loadLockScreenStyleSync()), []);
 
-    // 根据壁纸 ID 获取图片 Data URL
+    // ready 变化时要重读：开机首帧本地数据库还没读完
     useEffect(() => {
-        if (!wallpaperAssetId) {
+        const sync = () => {
+            const settings = loadLockScreenSettings();
+            if (ready) setStyle(settings.style);
+            setAssetId(settings.wallpaperAssetId);
+        };
+        sync();
+        window.addEventListener(LOCK_SCREEN_EVENT, sync);
+        return () => window.removeEventListener(LOCK_SCREEN_EVENT, sync);
+    }, [ready]);
+
+    useEffect(() => {
+        let cancelled = false;
+        if (!assetId) {
             setWallpaperUrl(null);
             return;
         }
-        getThemeAssetMap([wallpaperAssetId]).then((assets) => {
-            setWallpaperUrl(assets[wallpaperAssetId] || null);
-        }).catch(() => setWallpaperUrl(null));
-    }, [wallpaperAssetId]);
+        getThemeAssetMap([assetId])
+            .then(assets => { if (!cancelled) setWallpaperUrl(assets[assetId] || null); })
+            .catch(() => { if (!cancelled) setWallpaperUrl(null); });
+        return () => { cancelled = true; };
+    }, [assetId]);
 
-    const tryEnter = () => {
-        if (!ready) return;
-        onEnter?.();
+    const move = (y: number, animate: boolean) => {
+        const el = rootRef.current;
+        if (!el) return;
+        el.style.transition = animate ? `transform ${UNLOCK_MS}ms cubic-bezier(.2,.8,.2,1)` : "none";
+        el.style.transform = y ? `translate3d(0, ${y}px, 0)` : "";
     };
 
-    const onPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-        gestureRef.current = { y: e.clientY, active: true };
+    const unlock = () => {
+        if (!ready || leaving.current) return;
+        leaving.current = true;
+        move(-(rootRef.current?.offsetHeight || window.innerHeight), true);
+        window.setTimeout(() => onEnter?.(), UNLOCK_MS);
     };
-    const onPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
-        if (!gestureRef.current.active) return;
-        gestureRef.current.active = false;
-        if (gestureRef.current.y - e.clientY > 48) {
-            tryEnter();
-        }
+
+    const onPointerDown = (e: React.PointerEvent) => {
+        if (!ready || leaving.current || !e.isPrimary) return;
+        drag.current = { id: e.pointerId, y: e.clientY, dy: 0, time: e.timeStamp };
+    };
+    const onPointerMove = (e: React.PointerEvent) => {
+        const d = drag.current;
+        if (d.id !== e.pointerId) return;
+        d.dy = Math.min(0, e.clientY - d.y);
+        if (d.dy > -6) return;
+        // 确认是拖动后才捕获指针，否则会吞掉按钮的点击
+        e.currentTarget.setPointerCapture(e.pointerId);
+        move(d.dy, false);
+    };
+    const onPointerEnd = (e: React.PointerEvent) => {
+        const d = drag.current;
+        if (d.id !== e.pointerId) return;
+        d.id = -1;
+        const flick = d.dy < -30 && -d.dy / Math.max(1, e.timeStamp - d.time) > 0.45;
+        if (e.type === "pointerup" && (d.dy < -110 || flick)) unlock();
+        else move(0, true);
     };
 
     return (
         <div
+            ref={rootRef}
             className="lock-screen"
-            data-variant="ios-gray"
-            data-ready={ready ? "true" : "false"}
+            data-style={style}
+            data-photo={wallpaperUrl ? "" : undefined}
             onPointerDown={onPointerDown}
-            onPointerUp={onPointerUp}
-            role="button"
-            aria-label={ready ? "上滑或点击进入桌面" : "加载中"}
+            onPointerMove={onPointerMove}
+            onPointerUp={onPointerEnd}
+            onPointerCancel={onPointerEnd}
         >
-            {wallpaperUrl ? (
-                <div className="lock-screen-wall" style={{ backgroundImage: `url(${wallpaperUrl})` }} />
-            ) : (
-                <div className="lock-screen-wall lock-screen-default-wall" />
-            )}
-            <div className="lock-screen-dim" />
-            <div className="lock-screen-grain" />
+            <div className="lock-screen-bg" data-style={style} />
+            {wallpaperUrl && <img className="lock-screen-photo" src={wallpaperUrl} alt="" decoding="async" draggable={false} />}
 
-            <div className="lock-screen-content">
+            <div className="lock-screen-clock">
                 <div className="lock-screen-date">
-                    {now.getMonth() + 1}月{now.getDate()}日 · 周{WEEKDAYS[now.getDay()]}
+                    {now ? `${now.getMonth() + 1}月${now.getDate()}日 星期${WEEKDAYS[now.getDay()]}` : " "}
                 </div>
                 <div className="lock-screen-time">
-                    {pad2(now.getHours())}:{pad2(now.getMinutes())}
+                    <span>{now ? pad2(now.getHours()) : " "}</span>
+                    <i>:</i>
+                    <span>{now ? pad2(now.getMinutes()) : " "}</span>
                 </div>
-
-                <div className="lock-screen-flex" />
-
-                <button type="button" className="lock-screen-enter" onClick={tryEnter} disabled={!ready}>
-                    <span className="lock-screen-enter-pill">
-                        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
-                            <polyline points="18 15 12 9 6 15" />
-                        </svg>
-                    </span>
-                    <span className="lock-screen-enter-label">{ready ? "上滑进入" : "加载中…"}</span>
-                </button>
             </div>
+
+            <button type="button" className="lock-screen-enter" onClick={unlock} disabled={!ready}>
+                <span>{ready ? "上滑解锁" : "加载中…"}</span>
+                <b />
+            </button>
         </div>
     );
 }

@@ -12,7 +12,7 @@ import { LockScreen } from "./lock-screen";
 import { MusicProvider } from "@/lib/music-context";
 import { backfillCharacterMomentsCoverMemories } from "@/lib/character-moments-profile";
 import { hydrateKvDb, isKvHydrated } from "@/lib/kv-db";
-import { loadLockScreenHiddenSync, loadLockScreenSettings } from "@/lib/lockscreen-settings";
+import { loadLockScreenHiddenSync, loadLockScreenSettings, LOCK_NOW_EVENT } from "@/lib/lockscreen-settings";
 import { getThemeAssetMap, readThemeProfile } from "@/lib/theme-storage";
 import { resolveActiveIconSkins, type ThemeProfile } from "@/lib/theme-types";
 import { hasPendingMcpOAuthCallback } from "@/lib/tool-executor";
@@ -225,6 +225,14 @@ export function MainApp() {
   const [splashDismissed, setSplashDismissed] = useState(false);
   const [kvHydrateFailed, setKvHydrateFailed] = useState(false);
   const [initAttempt, setInitAttempt] = useState(0);
+  const [locked, setLocked] = useState(false);
+
+  // 手动锁屏盖在桌面上面，桌面不卸载，音乐和进行中的任务不受影响
+  useEffect(() => {
+    const lock = () => setLocked(true);
+    window.addEventListener(LOCK_NOW_EVENT, lock);
+    return () => window.removeEventListener(LOCK_NOW_EVENT, lock);
+  }, []);
 
   // 「隐藏锁屏」要在浏览器绘制前就跳过锁屏，才能做到无闪现、丝滑进桌面。
   // 用 useLayoutEffect 读同步 localStorage（首帧即可用），又不会造成 hydration 不一致。
@@ -318,11 +326,12 @@ export function MainApp() {
       ) : (
         <main className="app-root">
           <MusicProvider>
-            <div style={{display:"contents"}} inert={!welcomeDone}><DesktopShell
+            <div style={{display:"contents"}} inert={!welcomeDone || locked}><DesktopShell
               initialThemeProfile={preparedDesktopTheme?.profile}
               initialThemeAssets={preparedDesktopTheme?.assets}
             /></div>
             <UpdateWelcomeAnnouncement onDone={setWelcomeDone}/>
+            {locked && <div className="lock-overlay"><SplashScreen ready onEnter={() => setLocked(false)} /></div>}
             <CloudBackupScheduler />
             <RealityBridgeScheduler />
             <MediaMaintenanceScheduler />
