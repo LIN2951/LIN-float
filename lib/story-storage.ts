@@ -461,6 +461,7 @@ export type StoryGroup = {
 };
 
 export type StorySession = {
+  storyDate?: string;
   facingSourceKey?: string;
   sourceFacingMeetingId?: string;
   facingIdentity?: import("@/components/settings/user-identity").UserIdentity | null;
@@ -539,6 +540,7 @@ export type StoryMessage = {
   regexSignature?: string;
   parserVersion?: number;
   createdAt: string;
+  eventDate?: string;
 };
 
 export type StoryIllustrationDetails = {
@@ -564,6 +566,8 @@ export function storyReplyVersion(message: StoryMessage): StoryReplyVersion {
 }
 
 export type StoryProjectionEntry = {
+  sessionId?: string;
+  identityId?: string | null;
   id: string;
   timestamp: string;
   content: string;
@@ -855,6 +859,7 @@ export function loadStoryMessages(sessionId: string): StoryMessage[] {
 }
 
 export type CreateStorySessionOptions = {
+  storyDate?: string;
   ownerType?: StoryOwnerType;
   ownerId?: string;
   participantIds?: string[];
@@ -912,6 +917,7 @@ export function createOrGetStorySession(characterId: string, options: CreateStor
       ? Array.from(new Set((options.participantIds || [characterId]).filter(Boolean)))
       : [characterId],
     branchId,
+    storyDate: options.storyDate,
     branchName: options.branchName?.trim() || (branchId === "main" ? "主线剧情" : `分线剧情 ${ownerSessions.length}`),
     branchOrder: branchId === "main" ? 0 : options.branchOrder ?? Math.max(0, ...ownerSessions.map((item) => item.branchOrder ?? 0)) + 1,
     inheritRecentMemory: branchId === "main" ? true : Boolean(options.inheritRecentMemory),
@@ -1019,7 +1025,7 @@ export async function mergeStoryBranchesIntoMain(ownerType: StoryOwnerType, owne
   const touched = [main, ...eligible];
   const snapshot = new Map(touched.map(session => [session.id, loadStoryMessages(session.id)]));
   const copied = eligible.flatMap(session => pendingBranchMessages(session, main).map(message => ({ ...message,
-    id: generateId("story_merge"), sessionId: main.id, mergeOrigin: { sessionId: session.id, messageId: message.id } })));
+    id: generateId("story_merge"), sessionId: main.id, eventDate: message.eventDate ?? session.storyDate, mergeOrigin: { sessionId: session.id, messageId: message.id } })));
   const mergedAt = new Date().toISOString();
   const nextMain = { ...main, updatedAt: mergedAt, completedRounds: [...snapshot.get(main.id)!, ...copied].filter(message => message.role === "assistant").length };
   const nextSources = eligible.map(session => ({ ...session, mergedIntoMainAt: mergedAt, mergedIntoMainSessionId: main.id,
@@ -1166,7 +1172,7 @@ export function pushStoryMessage(
   return message;
 }
 
-export function saveStoryReplyVersion(messageId: string, content: StoryReplyContent): StoryMessage | undefined {
+export function saveStoryReplyVersion(messageId: string, content: StoryReplyContent, keepFollowing = false): StoryMessage | undefined {
   const current = _messagesCache.find(message => message.id === messageId && message.role === "assistant");
   if (!current) return;
   const { id, ...initial } = storyReplyVersion(current);
@@ -1174,14 +1180,28 @@ export function saveStoryReplyVersion(messageId: string, content: StoryReplyCont
   const next = { ...current, ...content, illustration: content.illustration, activeReplyVersionId: versionId,
     replyVersions: [...(current.replyVersions ?? [{ id, ...initial }]), { id: versionId, ...content }] };
   const messages = loadStoryMessages(current.sessionId);
-  const tail = new Set(messages.slice(messages.findIndex(message => message.id === current.id) + 1).map(message => message.id));
+  const tail = new Set(keepFollowing ? [] : messages.slice(messages.findIndex(message => message.id === current.id) + 1).map(message => message.id));
   _messagesCache = _messagesCache.filter(message => !tail.has(message.id)).map(message => message.id === current.id ? next : message);
   void storyDb.transaction("rw", storyDb.messages, async () => {
     await storyDb.messages.bulkDelete([...tail]);
     await storyDb.messages.put(next);
   }).catch(() => undefined);
-  updateStorySession(next.sessionId, { lastMessageId: next.id, lastMessagePreview: next.rawContent.replace(/\s+/g, " ").trim().slice(0, 64), lastMessageAt: next.createdAt });
+  if (!keepFollowing || messages.at(-1)?.id === next.id) updateStorySession(next.sessionId, { lastMessageId: next.id, lastMessagePreview: next.rawContent.replace(/\s+/g, " ").trim().slice(0, 64), lastMessageAt: next.createdAt });
   return next;
+}
+
+// A stopped generation is a local text-only reply. Never enqueue images,
+// summaries or follow-up calls, and never remove a later conversation.
+export function saveInterruptedStoryReply(sessionId:string, text:string, retryTarget?:string) {
+  const partial=text.trim();
+  if (!partial) return;
+  const content:StoryReplyContent={rawContent:partial,renderedContent:partial,storySummary:undefined,
+    illustration:undefined,regexSignature:undefined,parserVersion:undefined};
+  if (retryTarget) {
+    if(!loadStoryMessages(sessionId).some(m=>m.id===retryTarget && m.role==="assistant"))return;
+    return saveStoryReplyVersion(retryTarget,content,true);
+  }
+  return pushStoryMessage({sessionId,role:"assistant",...content},true);
 }
 
 export function selectStoryReplyVersion(messageId: string, versionId: string) {
@@ -1293,15 +1313,15 @@ function stripStoryScanExcludedContent(text: string, excludedTags?: string): str
 
 export function loadStoryProjectionEntries(
   characterId: string,
-  options?: { afterTimestamp?: string; userName?: string; charName?: string; includeUnmemorized?: boolean }
+  options?: { afterTimestamp?: string; userName?: string; charName?: string; includeUnmemorized?: boolean; includeUnsummarized?: boolean; excludeSessionId?: string; beforeStoryDate?: string }
 ): StoryProjectionEntry[] {
   const sessions = _sessionsCache.filter((item) => {
     const participants = item.participantIds?.length ? item.participantIds : [item.characterId];
-    if (!participants.includes(characterId)) return false;
+    if (!participants.includes(characterId) || item.id === options?.excludeSessionId) return false;
     if (options?.includeUnmemorized) return true;
-    if ((item.branchId || "main") === "main") return true;
     if (item.independentStory) return Boolean(item.includedInMemoryAt);
-    return item.inheritRecentMemory === true || Boolean(item.includedInMemoryAt);
+    // This flag controls reads at branch creation, not publication of its own events.
+    return true;
   });
   if (!sessions.length) return [];
   const sessionLabels = new Map(sessions.map(session => [session.id, session.title || session.branchName || ((session.branchId || "main") === "main" ? "主线" : "分线")]));
@@ -1317,21 +1337,31 @@ export function loadStoryProjectionEntries(
 
   for (let i = 0; i < messages.length; i++) {
     const current = messages[i];
-    if (current.role !== "assistant") continue;
+    if (current.role !== "assistant" || (options?.excludeSessionId && current.mergeOrigin?.sessionId === options.excludeSessionId)) continue;
     if (copiedOrigins.has(JSON.stringify([current.sessionId, current.id]))) continue;
     const legacyBefore = legacyWatermarks.get(current.sessionId);
     if (legacyBefore && current.createdAt <= legacyBefore) continue;
     if (options?.afterTimestamp && current.createdAt <= options.afterTimestamp) continue;
 
-    if (!current.storySummary && !options?.includeUnmemorized) continue;
+    if (!current.storySummary && !options?.includeUnmemorized && !options?.includeUnsummarized) continue;
     const sourceText = current.storySummary || current.rawContent;
-    const summaryText = compactProjectionText(options?.includeUnmemorized ? stripStoryScanExcludedContent(sourceText, sessionById.get(current.sessionId)?.contextExcludedTags) : sourceText, options?.includeUnmemorized ? 100000 : 500);
+    const summaryText = compactProjectionText(options?.includeUnmemorized || options?.includeUnsummarized ? stripStoryScanExcludedContent(sourceText, sessionById.get(current.sessionId)?.contextExcludedTags) : sourceText, options?.includeUnmemorized ? 100000 : 500);
     if (!summaryText) continue;
 
-    const ts = formatChatTimestamp(current.createdAt);
+    const dateInStory = current.eventDate ?? sessionById.get(current.sessionId)?.storyDate;
+    const recorded = new Date(current.createdAt);
+    const inStory = dateInStory ? new Date(dateInStory + "T12:00:00") : recorded;
+    if (dateInStory) inStory.setHours(recorded.getHours(), recorded.getMinutes(), recorded.getSeconds(), recorded.getMilliseconds());
+    const timestamp = Number.isFinite(+inStory) ? inStory.toISOString() : current.createdAt;
+    if (options?.beforeStoryDate && (
+      dateInStory ?? [recorded.getFullYear(), String(recorded.getMonth() + 1).padStart(2, "0"), String(recorded.getDate()).padStart(2, "0")].join("-")
+    ) > options.beforeStoryDate) continue;
+    const ts = formatChatTimestamp(timestamp);
     projections.push({
       id: `story_projection_${current.id}`,
-      timestamp: current.createdAt,
+      sessionId: current.mergeOrigin?.sessionId ?? current.sessionId,
+      identityId: sessionById.get(current.sessionId)?.facingIdentity?.id,
+      timestamp,
       content: `[事件 ${ts}] ${options?.includeUnmemorized ? `【${sessionLabels.get(current.sessionId) || "剧情"}】` : ""}${summaryText}`,
       ...(options?.includeUnmemorized ? { sourceLabel: sessionLabels.get(current.sessionId) } : {}),
     });
@@ -1345,17 +1375,23 @@ export async function continueFacingInStory(meeting: import("./facing-storage").
   identity: import("@/components/settings/user-identity").UserIdentity | null,
 ): Promise<StorySession> {
   const participants = [...new Set(meeting.participantIds ?? meeting.mapContext?.participantIds ?? [meeting.characterId])];
-  if(participants.length!==1)throw new Error("多人面对面不支持衔接剧情。");
+  if (!participants.length) throw new Error("缺少见面角色。");
   await hydrateStoryStorage();
   const snapshotKey = JSON.stringify([meeting.id, meeting.turns.at(-1)?.id ?? "", meeting.updatedAt, meeting.scene]);
-  const groupId=meeting.characterId,ownerType="single" as const;
-  const main=createOrGetStorySession(meeting.characterId,{ownerType,ownerId:groupId,participantIds:participants});
+  // Preserve the group's original primary character (API and preset binding).
+  const group = participants.length > 1 ? loadStoryGroups().find(g=>
+    g.characterIds.length===participants.length && participants.every(id=>g.characterIds.includes(id))
+  ) ?? createStoryGroup(participants,meeting.title) : undefined;
+  const members=group?.characterIds ?? participants;
+  const primary=members[0];
+  const groupId=group?.id ?? primary, ownerType=group ? "group" : "single";
+  const main=createOrGetStorySession(primary,{ownerType,ownerId:groupId,participantIds:members});
   let saved!: StorySession; let copied: StoryMessage[]=[];
   await storyDb.transaction("rw",storyDb.sessions,storyDb.messages,async()=>{
-    const existing=(await storyDb.sessions.toArray()).find(item=>item.facingSourceKey===snapshotKey);
+    const existing=(await storyDb.sessions.toArray()).find(item=>item.facingSourceKey===snapshotKey && getStorySessionOwnerKey(item)===ownerType+":"+groupId);
     if(existing){saved=existing;copied=await storyDb.messages.where("sessionId").equals(existing.id).toArray();return;}
     const now=new Date().toISOString(),id=generateId("story_sess");
-    saved={...main,id,branchId:`facing_${generateId("branch")}`,branchName:`面对面续写 · ${meeting.scene?.sceneName||meeting.title||"当前对话"}`,
+    saved={...main,id,characterId:primary,participantIds:members,hiddenFromBranchList:false,branchId:`facing_${generateId("branch")}`,branchName:`面对面续写 · ${meeting.scene?.sceneName||meeting.title||"当前对话"}`,
       branchOrder:Math.max(0,..._sessionsCache.filter(s=>s.ownerId===groupId).map(s=>s.branchOrder??0))+1,createdAt:now,updatedAt:now,
       inheritRecentMemory:false,inheritRecentMemoryLocked:false,independentStory:meeting.type==="independent",autoStartPrompt:undefined,
       facingSourceKey:snapshotKey,facingIdentity:identity,sourceFacingMeetingId:meeting.id};
@@ -1371,6 +1407,6 @@ export async function continueFacingInStory(meeting: import("./facing-storage").
   _messagesCache=[..._messagesCache.filter(m=>m.sessionId!==saved.id),...copied];
   const key=`${ownerType}:${groupId}`;let pages:Record<string,string>={};try{pages=JSON.parse(kvGet("story-active-page-map-v1")??"{}");}catch{}
   kvSet("story-active-page-map-v1",JSON.stringify({...pages,[key]:saved.id}));
-  kvSet("story-last-active-character-id",meeting.characterId);kvSet("story-last-active-target-v1",JSON.stringify({ownerType,ownerId:groupId}));
+  kvSet("story-last-active-character-id",primary);kvSet("story-last-active-target-v1",JSON.stringify({ownerType,ownerId:groupId}));
   return saved;
 }

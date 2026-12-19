@@ -1,4 +1,5 @@
 "use client";
+import { FloatingExtensions } from "@/components/floating-extensions";
 
 import { Component, memo, useCallback, useEffect, useInsertionEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ErrorInfo, type ReactNode } from "react";
 
@@ -976,7 +977,7 @@ function useAndroidCaretKeyboardLift() {
 
     const handleFocusIn = (event: FocusEvent) => {
       const target = event.target;
-      if (!isKeyboardEditableElement(target) || target.closest(".facing-room")) return;
+      if (!isKeyboardEditableElement(target) || target.closest(".facing-room, [data-local-keyboard-viewport]")) return;
       focusedElement = target;
       requestUpdate();
     };
@@ -4965,6 +4966,7 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#121110;color:rgb
               ) : null}
               <FloatingTools />
               <MascotFloat />
+              <FloatingExtensions app={activeApp} apps={customApps} />
               {/* 预览弹窗宿主：独立于桌宠的展开/收起状态，否则桌宠收成小球时弹不出来 */}
               <MascotPreviewHost />
 
